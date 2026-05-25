@@ -15,6 +15,10 @@ EXP1_MEMS=("512" "1024" "256" "512")
 EXP2_FUNCS=("v_a" "v_b" "v_c" "i_a" "i_b" "i_c" "i_d" "e_a" "e_b" "e_c" "e_d")
 EXP2_MEMS=("512" "1024" "512" "512" "1024" "1024" "512" "512" "512" "512" "512")
 
+# Exp 3 Functions (Cascade Cold Start)
+EXP3_FUNCS=("cs_a" "cs_b" "cs_c")
+EXP3_MEMS=("512" "1024" "256")
+
 deploy_group() {
     local group_name=$1
     local -a funcs=("${!2}")
@@ -66,5 +70,13 @@ deploy_group "exp1" EXP1_FUNCS[@] EXP1_MEMS[@] "function_a/lambda_handler.py" # 
 # Deploy Exp 2
 echo "--- Deploying Experiment 2 Functions ---"
 deploy_group "exp2" EXP2_FUNCS[@] EXP2_MEMS[@] "exp2/generic_handler.py"
+
+# Deploy Exp 3
+echo "--- Deploying Experiment 3 Functions ---"
+deploy_group "exp3" EXP3_FUNCS[@] EXP3_MEMS[@] "exp3/cascade_handler.py"
+for FUNC_NAME in "${EXP3_FUNCS[@]}"; do
+    aws lambda update-function-configuration --function-name $FUNC_NAME --environment "Variables={SIMULATED_TAU_SEC=4}" --region $REGION > /dev/null
+    aws lambda wait function-updated --function-name $FUNC_NAME --region $REGION
+done
 
 echo "All deployments done."

@@ -5,7 +5,7 @@ import os
 # --- ARTIFICIAL COLD START PARAMETERS ---
 _IS_COLD = True
 _LAST_INVOKE_TIME = 0
-SIMULATED_TAU_SEC = 60  # 1 minute: more aggressive recycle window to force propagation
+SIMULATED_TAU_SEC = float(os.environ.get('SIMULATED_TAU_SEC', '60'))
 
 def simulate_work(duration_ms):
     """
@@ -15,11 +15,13 @@ def simulate_work(duration_ms):
     while (time.time() - start_time) * 1000 < duration_ms:
         _ = 1 + 1
 
-def get_response(event, context, duration_ms, init_penalty_ms=5000):
+def get_response(event, context, duration_ms, init_penalty_ms=None):
     global _IS_COLD, _LAST_INVOKE_TIME
     
     now = time.time()
     is_warmup = event.get('warmup', False)
+    if init_penalty_ms is None:
+        init_penalty_ms = int(os.environ.get('INIT_PENALTY_MS', '5000'))
     
     # Identify cold start
     idle_time = now - _LAST_INVOKE_TIME if _LAST_INVOKE_TIME > 0 else 0

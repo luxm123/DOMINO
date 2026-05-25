@@ -29,9 +29,10 @@ class EventLogger:
             # Use the node/function name if available, otherwise index
             node_id = step.get('node') or step.get('function_name') or f"step_{i}"
             
-            row[f"{node_id}_latency_ms"] = step.get('latency_ms')
+            row[f"{node_id}_latency_ms"] = step.get('latency_ms') or step.get('step_latency_ms') or step.get('duration_ms')
             row[f"{node_id}_lambda_duration_ms"] = step.get('lambda_duration_ms')
             row[f"{node_id}_is_warmup"] = step.get('is_warmup')
+            row[f"{node_id}_was_cold"] = step.get('was_cold')
             row[f"{node_id}_status"] = step.get('status')
 
         # To handle dynamic keys (especially in 'branch' workflow), 
