@@ -4,7 +4,6 @@ import time
 import argparse
 import statistics
 from tqdm import tqdm
-import pandas as pd
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
@@ -49,6 +48,19 @@ def _update_tau_sec(client, function_names, tau_sec):
         waiter.wait(FunctionName=fn, WaiterConfig={'Delay': 2, 'MaxAttempts': 60})
 
 
+def _set_reserved_concurrency(client, function_names, reserved_concurrency):
+    for fn in function_names:
+        if reserved_concurrency is None:
+            continue
+        if reserved_concurrency < 0:
+            client.client.delete_function_concurrency(FunctionName=fn)
+            continue
+        client.client.put_function_concurrency(
+            FunctionName=fn,
+            ReservedConcurrentExecutions=int(reserved_concurrency),
+        )
+
+
 def _keep_warm(client, function_names, wait_sec, interval_sec):
     end = time.time() + wait_sec
     while time.time() < end:
@@ -57,7 +69,16 @@ def _keep_warm(client, function_names, wait_sec, interval_sec):
         time.sleep(interval_sec)
 
 
-def run(count, chain, output_dir, tau_sec=None, idle_buffer_sec=1.0, keepalive_interval_sec=1.0):
+def run(
+    count,
+    chain,
+    output_dir,
+    tau_sec=None,
+    idle_buffer_sec=1.0,
+    keepalive_interval_sec=1.0,
+    scenario='all',
+    reserved_concurrency=None,
+):
     os.makedirs(output_dir, exist_ok=True)
 
     client = LambdaClient()
@@ -66,6 +87,9 @@ def run(count, chain, output_dir, tau_sec=None, idle_buffer_sec=1.0, keepalive_i
 
     if tau_sec is not None:
         _update_tau_sec(client, chain, tau_sec)
+
+    if reserved_concurrency is not None:
+        _set_reserved_concurrency(client, chain, reserved_concurrency)
 
     scenario_defs = [
         ('all_warm', 'all_warm', {'mode': 'warm'}),
@@ -77,6 +101,8 @@ def run(count, chain, output_dir, tau_sec=None, idle_buffer_sec=1.0, keepalive_i
     summaries = {}
 
     for scenario_name, exp_name, cfg in scenario_defs:
+        if scenario != 'all' and scenario_name != scenario:
+            continue
         latencies = []
         print(f"\n--- Scenario: {scenario_name} ---")
 
@@ -136,6 +162,8 @@ def main():
     parser.add_argument('--tau-sec', type=float, default=None)
     parser.add_argument('--idle-buffer-sec', type=float, default=1.0)
     parser.add_argument('--keepalive-interval-sec', type=float, default=1.0)
+    parser.add_argument('--scenario', type=str, default='all', choices=['all', 'all_warm', 'all_cold', 'only_a_cold', 'only_b_cold'])
+    parser.add_argument('--reserved-concurrency', type=int, default=None)
     args = parser.parse_args()
 
     chain = [x.strip() for x in args.chain.split(',') if x.strip()]
@@ -146,6 +174,8 @@ def main():
         tau_sec=args.tau_sec,
         idle_buffer_sec=args.idle_buffer_sec,
         keepalive_interval_sec=args.keepalive_interval_sec,
+        scenario=args.scenario,
+        reserved_concurrency=args.reserved_concurrency,
     )
 
 
