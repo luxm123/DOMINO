@@ -53,12 +53,18 @@ def _set_reserved_concurrency(client, function_names, reserved_concurrency):
         if reserved_concurrency is None:
             continue
         if reserved_concurrency < 0:
-            client.client.delete_function_concurrency(FunctionName=fn)
+            try:
+                client.client.delete_function_concurrency(FunctionName=fn)
+            except Exception as e:
+                print(f"warning: failed to delete reserved concurrency for {fn}: {e}")
             continue
-        client.client.put_function_concurrency(
-            FunctionName=fn,
-            ReservedConcurrentExecutions=int(reserved_concurrency),
-        )
+        try:
+            client.client.put_function_concurrency(
+                FunctionName=fn,
+                ReservedConcurrentExecutions=int(reserved_concurrency),
+            )
+        except Exception as e:
+            print(f"warning: failed to set reserved concurrency for {fn}: {e}")
 
 
 def _keep_warm(client, function_names, wait_sec, interval_sec):
