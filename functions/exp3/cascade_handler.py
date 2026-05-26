@@ -19,11 +19,11 @@ def lambda_handler(event, context):
             break
 
     configs = {
-        'cs_a': {'init_ms': 3000, 'exec_ms': 500},
-        'cs_b': {'init_ms': 3000, 'exec_ms': 800},
-        'cs_c': {'init_ms': 3000, 'exec_ms': 300},
+        'cs_a': {'exec_ms': 500},
+        'cs_b': {'exec_ms': 800},
+        'cs_c': {'exec_ms': 300},
     }
 
-    config = configs.get(func_key, {'init_ms': 3000, 'exec_ms': 500})
-    return get_response(event, context, config['exec_ms'], config['init_ms'])
+    config = configs.get(func_key, {'exec_ms': 500})
+    return get_response(event, context, config['exec_ms'])
 

@@ -75,7 +75,7 @@ deploy_group "exp2" EXP2_FUNCS[@] EXP2_MEMS[@] "exp2/generic_handler.py"
 echo "--- Deploying Experiment 3 Functions ---"
 deploy_group "exp3" EXP3_FUNCS[@] EXP3_MEMS[@] "exp3/cascade_handler.py"
 for FUNC_NAME in "${EXP3_FUNCS[@]}"; do
-    aws lambda update-function-configuration --function-name $FUNC_NAME --environment "Variables={SIMULATED_TAU_SEC=4}" --region $REGION > /dev/null
+    aws lambda update-function-configuration --function-name $FUNC_NAME --environment "Variables={SIMULATED_TAU_SEC=4,INIT_PENALTY_MS=3000,FORCE_WARM=0}" --region $REGION > /dev/null
     aws lambda wait function-updated --function-name $FUNC_NAME --region $REGION
 done
 

@@ -35,8 +35,13 @@ def _summarize(values):
     }
 
 
+def _base_name(fn):
+    return fn.split(':', 1)[0]
+
+
 def _update_tau_sec(client, function_names, tau_sec):
     for fn in function_names:
+        fn = _base_name(fn)
         cfg = client.client.get_function_configuration(FunctionName=fn)
         env = cfg.get('Environment', {}).get('Variables', {}) or {}
         env['SIMULATED_TAU_SEC'] = str(tau_sec)
@@ -48,8 +53,23 @@ def _update_tau_sec(client, function_names, tau_sec):
         waiter.wait(FunctionName=fn, WaiterConfig={'Delay': 2, 'MaxAttempts': 60})
 
 
+def _update_env_vars(client, function_names, updates):
+    for fn in function_names:
+        fn = _base_name(fn)
+        cfg = client.client.get_function_configuration(FunctionName=fn)
+        env = cfg.get('Environment', {}).get('Variables', {}) or {}
+        env.update({k: str(v) for k, v in updates.items()})
+        client.client.update_function_configuration(
+            FunctionName=fn,
+            Environment={'Variables': env},
+        )
+        waiter = client.client.get_waiter('function_updated')
+        waiter.wait(FunctionName=fn, WaiterConfig={'Delay': 2, 'MaxAttempts': 60})
+
+
 def _set_reserved_concurrency(client, function_names, reserved_concurrency):
     for fn in function_names:
+        fn = _base_name(fn)
         if reserved_concurrency is None:
             continue
         if reserved_concurrency < 0:
@@ -109,6 +129,14 @@ def run(
     for scenario_name, exp_name, cfg in scenario_defs:
         if scenario != 'all' and scenario_name != scenario:
             continue
+
+        if scenario_name == 'all_warm':
+            _update_env_vars(client, chain, {'FORCE_WARM': '1'})
+        else:
+            _update_env_vars(client, chain, {'FORCE_WARM': '0'})
+        for fn in chain:
+            client.invoke(fn, payload={'warmup': True})
+
         latencies = []
         print(f"\n--- Scenario: {scenario_name} ---")
 

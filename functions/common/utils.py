@@ -22,14 +22,17 @@ def get_response(event, context, duration_ms, init_penalty_ms=None):
     is_warmup = event.get('warmup', False)
     if init_penalty_ms is None:
         init_penalty_ms = int(os.environ.get('INIT_PENALTY_MS', '5000'))
+    force_warm = os.environ.get('FORCE_WARM', '0') == '1'
     
     # Identify cold start
     idle_time = now - _LAST_INVOKE_TIME if _LAST_INVOKE_TIME > 0 else 0
-    should_sim_cold = _IS_COLD or (idle_time > SIMULATED_TAU_SEC)
+    should_sim_cold = (not force_warm) and (_IS_COLD or (idle_time > SIMULATED_TAU_SEC))
     
     if should_sim_cold:
         # 1. ALWAYS execute initialization penalty if cold
         time.sleep(init_penalty_ms / 1000.0)
+        _IS_COLD = False
+    elif force_warm:
         _IS_COLD = False
     
     _LAST_INVOKE_TIME = time.time()
