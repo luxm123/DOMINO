@@ -25,5 +25,10 @@ def lambda_handler(event, context):
     }
 
     config = configs.get(func_key, {'exec_ms': 500})
+    if func_key == 'cs_b':
+        sleep_ms = event.get('sleep_ms')
+        if sleep_ms is not None:
+            event = dict(event)
+            event['extra_sleep_ms'] = int(sleep_ms)
     return get_response(event, context, config['exec_ms'])
 
