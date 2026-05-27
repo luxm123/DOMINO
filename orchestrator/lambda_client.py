@@ -1,6 +1,8 @@
 import boto3
 import json
 import time
+import random
+import string
 from botocore.config import Config
 
 class LambdaClient:
@@ -47,6 +49,36 @@ class LambdaClient:
             except (self.client.exceptions.ResourceConflictException, 
                     self.client.exceptions.TooManyRequestsException,
                     self.client.exceptions.ServiceException) as e:
+                if attempt < max_retries - 1:
+                    time.sleep((2 ** attempt) + random.random())
+                else:
+                    return False
+            except Exception:
+                return False
+
+    def force_cold_start_by_env(self, function_name, env_key='COLD_TOKEN'):
+        max_retries = 10
+        for attempt in range(max_retries):
+            try:
+                response = self.client.get_function_configuration(FunctionName=function_name)
+                env = response.get('Environment', {}).get('Variables', {}) or {}
+                token = ''.join(random.choice(string.ascii_letters + string.digits) for _ in range(16))
+                env[env_key] = token
+                self.client.update_function_configuration(
+                    FunctionName=function_name,
+                    Environment={'Variables': env},
+                )
+                waiter = self.client.get_waiter('function_updated')
+                waiter.wait(
+                    FunctionName=function_name,
+                    WaiterConfig={'Delay': 2, 'MaxAttempts': 60},
+                )
+                return True
+            except (
+                self.client.exceptions.ResourceConflictException,
+                self.client.exceptions.TooManyRequestsException,
+                self.client.exceptions.ServiceException,
+            ):
                 if attempt < max_retries - 1:
                     time.sleep((2 ** attempt) + random.random())
                 else:

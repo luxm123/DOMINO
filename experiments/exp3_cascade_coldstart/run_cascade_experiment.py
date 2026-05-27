@@ -104,6 +104,8 @@ def run(
     keepalive_interval_sec=1.0,
     scenario='all',
     reserved_concurrency=None,
+    real_reset=False,
+    reset_method='env',
 ):
     os.makedirs(output_dir, exist_ok=True)
 
@@ -156,7 +158,15 @@ def run(
             idle_sec = float(tau_to_use) + float(idle_buffer_sec)
 
             if mode == 'all_cold':
-                time.sleep(idle_sec)
+                if real_reset:
+                    for fn in chain:
+                        base_fn = _base_name(fn)
+                        ok = client.force_cold_start_by_env(base_fn) if reset_method == 'env' else client.force_cold_start(base_fn)
+                        if not ok:
+                            print(f"warning: failed to force cold start for {base_fn}")
+                    time.sleep(2.0)
+                else:
+                    time.sleep(idle_sec)
                 res = executor.execute_chain(chain)
                 logger.log_workflow(exp_name, res)
                 latencies.append(res['total_latency_ms'])
@@ -164,7 +174,16 @@ def run(
                 continue
 
             if mode == 'only_a_cold':
-                _keep_warm(client, chain[1:], idle_sec, keepalive_interval_sec)
+                if real_reset:
+                    base_fn = _base_name(chain[0])
+                    ok = client.force_cold_start_by_env(base_fn) if reset_method == 'env' else client.force_cold_start(base_fn)
+                    if not ok:
+                        print(f"warning: failed to force cold start for {base_fn}")
+                    time.sleep(2.0)
+                    for fn in chain[1:]:
+                        client.invoke(fn, payload={'warmup': True})
+                else:
+                    _keep_warm(client, chain[1:], idle_sec, keepalive_interval_sec)
                 res = executor.execute_chain(chain, ping_others=True, ping_interval_sec=keepalive_interval_sec)
                 logger.log_workflow(exp_name, res)
                 latencies.append(res['total_latency_ms'])
@@ -172,9 +191,18 @@ def run(
                 continue
 
             if mode == 'only_b_cold':
-                _keep_warm(client, [chain[0], chain[2]], idle_sec, keepalive_interval_sec)
-                client.invoke(chain[0], payload={'warmup': True})
-                client.invoke(chain[2], payload={'warmup': True})
+                if real_reset:
+                    base_fn = _base_name(chain[1])
+                    ok = client.force_cold_start_by_env(base_fn) if reset_method == 'env' else client.force_cold_start(base_fn)
+                    if not ok:
+                        print(f"warning: failed to force cold start for {base_fn}")
+                    time.sleep(2.0)
+                    client.invoke(chain[0], payload={'warmup': True})
+                    client.invoke(chain[2], payload={'warmup': True})
+                else:
+                    _keep_warm(client, [chain[0], chain[2]], idle_sec, keepalive_interval_sec)
+                    client.invoke(chain[0], payload={'warmup': True})
+                    client.invoke(chain[2], payload={'warmup': True})
                 res = executor.execute_chain(chain, ping_others=False)
                 logger.log_workflow(exp_name, res)
                 latencies.append(res['total_latency_ms'])
@@ -198,6 +226,8 @@ def main():
     parser.add_argument('--keepalive-interval-sec', type=float, default=1.0)
     parser.add_argument('--scenario', type=str, default='all', choices=['all', 'all_warm', 'all_cold', 'only_a_cold', 'only_b_cold'])
     parser.add_argument('--reserved-concurrency', type=int, default=None)
+    parser.add_argument('--real-reset', action='store_true')
+    parser.add_argument('--reset-method', type=str, default='env', choices=['env', 'mem'])
     args = parser.parse_args()
 
     chain = [x.strip() for x in args.chain.split(',') if x.strip()]
@@ -210,6 +240,8 @@ def main():
         keepalive_interval_sec=args.keepalive_interval_sec,
         scenario=args.scenario,
         reserved_concurrency=args.reserved_concurrency,
+        real_reset=args.real_reset,
+        reset_method=args.reset_method,
     )
 
 
