@@ -74,6 +74,8 @@ def run(count, chain, b_sleep_sec, output_dir):
     c_container_ids = set()
     b_log_streams = set()
     c_log_streams = set()
+    b_errors = 0
+    c_errors = 0
     exp_name = 'real_only_b_cold_stress'
     print(f"\n--- Scenario: {exp_name} ---")
 
@@ -103,6 +105,8 @@ def run(count, chain, b_sleep_sec, output_dir):
         t1 = time.time()
         b_res['step_latency_ms'] = (t1 - t0) * 1000
         steps.append(b_res)
+        if b_res.get('status') != 'success':
+            b_errors += 1
         if b_res.get('container_id'):
             b_container_ids.add(b_res.get('container_id'))
         if b_res.get('log_stream_name'):
@@ -113,6 +117,8 @@ def run(count, chain, b_sleep_sec, output_dir):
         t1 = time.time()
         c_res['step_latency_ms'] = (t1 - t0) * 1000
         steps.append(c_res)
+        if c_res.get('status') != 'success':
+            c_errors += 1
         if c_res.get('container_id'):
             c_container_ids.add(c_res.get('container_id'))
         if c_res.get('log_stream_name'):
@@ -127,7 +133,7 @@ def run(count, chain, b_sleep_sec, output_dir):
     s = _summarize(latencies)
     print("\n=== Summary (E2E) ===")
     print(f"{exp_name}: p50={s['p50_ms']:.1f}ms p95={s['p95_ms']:.1f}ms p99={s['p99_ms']:.1f}ms mean={s['mean_ms']:.1f}ms")
-    print(f"{exp_name}: b_unique_containers={len(b_container_ids)} b_unique_log_streams={len(b_log_streams)} c_unique_containers={len(c_container_ids)} c_unique_log_streams={len(c_log_streams)}")
+    print(f"{exp_name}: b_unique_containers={len(b_container_ids)} b_unique_log_streams={len(b_log_streams)} c_unique_containers={len(c_container_ids)} c_unique_log_streams={len(c_log_streams)} b_errors={b_errors} c_errors={c_errors}")
 
 
 def main():

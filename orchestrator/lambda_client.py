@@ -3,11 +3,16 @@ import json
 import time
 import random
 import string
+import os
 from botocore.config import Config
 
 class LambdaClient:
     def __init__(self, region_name='us-east-1'):
+        read_timeout = int(os.environ.get('BOTO_READ_TIMEOUT_SEC', '900'))
+        connect_timeout = int(os.environ.get('BOTO_CONNECT_TIMEOUT_SEC', '60'))
         config = Config(
+            read_timeout=read_timeout,
+            connect_timeout=connect_timeout,
             retries = {
                 'max_attempts': 3,
                 'mode': 'standard'
