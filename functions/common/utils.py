@@ -1,11 +1,13 @@
 import time
 import json
 import os
+import uuid
 
 # --- ARTIFICIAL COLD START PARAMETERS ---
 _IS_COLD = True
 _LAST_INVOKE_TIME = 0
 SIMULATED_TAU_SEC = float(os.environ.get('SIMULATED_TAU_SEC', '60'))
+_CONTAINER_ID = os.environ.get('DOMINO_CONTAINER_ID') or uuid.uuid4().hex
 
 def simulate_work(duration_ms):
     """
@@ -56,6 +58,8 @@ def get_response(event, context, duration_ms, init_penalty_ms=None):
             'duration_ms': duration_ms if not is_warmup else 0,
             'is_warmup': is_warmup,
             'was_cold': should_sim_cold,
-            'request_id': context.aws_request_id
+            'request_id': context.aws_request_id,
+            'log_stream_name': getattr(context, 'log_stream_name', None),
+            'container_id': _CONTAINER_ID,
         })
     }
