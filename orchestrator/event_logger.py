@@ -34,21 +34,38 @@ class EventLogger:
             row[f"{node_id}_is_warmup"] = step.get('is_warmup')
             row[f"{node_id}_was_cold"] = step.get('was_cold')
             row[f"{node_id}_status"] = step.get('status')
+            row[f"{node_id}_container_id"] = step.get('container_id')
+            row[f"{node_id}_log_stream_name"] = step.get('log_stream_name')
+            row[f"{node_id}_request_id"] = step.get('request_id')
+            row[f"{node_id}_error_type"] = step.get('error_type')
+            row[f"{node_id}_error"] = step.get('error')
 
         # To handle dynamic keys (especially in 'branch' workflow), 
         # we read existing headers if file exists.
+        existing_headers = None
+        existing_rows = None
         if file_exists and os.path.getsize(file_path) > 0:
             try:
                 with open(file_path, 'r', newline='') as f:
-                    reader = csv.reader(f)
-                    existing_headers = next(reader, None)
+                    reader = csv.DictReader(f)
+                    existing_headers = reader.fieldnames
+                    existing_rows = list(reader)
             except Exception:
                 existing_headers = None
+                existing_rows = None
+
+        if existing_headers:
+            combined = list(dict.fromkeys(list(existing_headers) + list(row.keys())))
+            if combined != list(existing_headers):
+                with open(file_path, 'w', newline='') as f:
+                    writer = csv.DictWriter(f, fieldnames=combined, extrasaction='ignore')
+                    writer.writeheader()
+                    for r in existing_rows or []:
+                        writer.writerow(r)
+                    writer.writerow(row)
+                return
 
         with open(file_path, 'a', newline='') as f:
-            # We use all keys in 'row' to ensure nothing is lost. 
-            # Note: This might cause mismatched columns if keys change across runs.
-            # In a production system, we'd use a more rigid schema or JSON.
             writer = csv.DictWriter(f, fieldnames=row.keys(), extrasaction='ignore')
             if not file_exists:
                 writer.writeheader()
