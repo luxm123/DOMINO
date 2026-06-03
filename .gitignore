@@ -10,3 +10,8 @@ analysis/output/
 .DS_Store
 .env
 config/lambda_trust_policy.json
+
+results/
+codex_*.md
+codex_*.txt
+README_PHASE*.md

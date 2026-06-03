@@ -1,0 +1,54 @@
+# Phase 1 dry-run configuration for AWS Lambda cold-start cascade validation.
+# This file contains no credentials and is safe to commit after review.
+
+aws:
+  region: us-east-1
+  functions:
+    A: cs_a
+    B: cs_b
+    C: cs_c
+
+output:
+  root_dir: results
+
+defaults:
+  delay_seconds: [30, 60, 120, 180, 300, 600]
+  repetitions: 10
+  dry_run: true
+
+experiments:
+  E1_retention_sensitivity:
+    enabled: true
+    topology: C
+    groups:
+      - retention_probe
+
+  E2_cascade_validation:
+    enabled: true
+    topology: A->B->C
+    groups:
+      - baseline_warm_B
+      - delay_only_control
+      - inject_B_cold
+      - inject_A_cold_control
+
+  E3_prewarming_intervention:
+    enabled: false
+    topology: A->B->C
+    groups:
+      - no_prewarm
+      - early_prewarm
+      - jit_prewarm
+      - random_prewarm
+
+injection:
+  method: env_token
+  env_key: COLD_TOKEN
+
+cost:
+  lambda_request_cost_per_million: 0.20
+  assumed_gb_second_cost: 0.0000166667
+  function_memory_mb:
+    A: 512
+    B: 1024
+    C: 256
