@@ -176,6 +176,24 @@ def _run_workload_idle_burst(executor, dag, cycles, burst_size, idle_sec, inter_
     return latencies
 
 
+def _run_workload_idle_burst_with_cycle_hook(
+    executor, dag, cycles, burst_size, idle_sec, inter_arrival_sec, logger, exp_name, on_cycle_start
+):
+    latencies = []
+    for cycle_idx in range(cycles):
+        if on_cycle_start:
+            on_cycle_start(cycle_idx)
+        if idle_sec > 0:
+            time.sleep(idle_sec)
+        for _ in tqdm(range(burst_size), leave=False):
+            res = executor.execute_dag(dag, strategy='vanilla')
+            logger.log_workflow(exp_name, res)
+            latencies.append(res['total_latency_ms'])
+            if inter_arrival_sec > 0:
+                time.sleep(inter_arrival_sec)
+    return latencies
+
+
 def _measure_warm_baseline(executor, dag, warm_nodes, warmup_rounds, burst_size, logger, exp_name):
     marker = {'warmup': True}
     for _ in range(warmup_rounds):
@@ -223,6 +241,24 @@ def _apply_env(client, function_names, updates):
                 raise
 
 
+def _parse_csv_list(s):
+    if not s:
+        return []
+    out = []
+    for x in s.split(','):
+        x = x.strip()
+        if x:
+            out.append(x)
+    return out
+
+
+def _force_cold_start_env(client, function_names, env_key='COLD_TOKEN'):
+    for fn in function_names:
+        ok = client.force_cold_start_by_env(fn, env_key=env_key)
+        if not ok:
+            raise RuntimeError(f'force_cold_start_by_env failed: {fn}')
+
+
 def search_min_cost(
     dag_name,
     dag,
@@ -238,6 +274,9 @@ def search_min_cost(
     burst_size,
     idle_sec,
     inter_arrival_sec,
+    experiment_mode,
+    inject_nodes,
+    inject_env_key,
     model_params,
     client,
     executor,
@@ -259,10 +298,19 @@ def search_min_cost(
             if workload == 'steady':
                 lat = _run_workload(executor, dag, workflow_count=workflow_count, gap_sec=gap_sec, logger=logger, exp_name=exp_name)
             else:
-                lat = _run_workload_idle_burst(
-                    executor, dag, cycles=cycles, burst_size=burst_size, idle_sec=idle_sec,
-                    inter_arrival_sec=inter_arrival_sec, logger=logger, exp_name=exp_name
-                )
+                if experiment_mode == 'real_inject':
+                    def on_cycle_start(_):
+                        _force_cold_start_env(client, inject_nodes, env_key=inject_env_key)
+
+                    lat = _run_workload_idle_burst_with_cycle_hook(
+                        executor, dag, cycles=cycles, burst_size=burst_size, idle_sec=idle_sec,
+                        inter_arrival_sec=inter_arrival_sec, logger=logger, exp_name=exp_name, on_cycle_start=on_cycle_start
+                    )
+                else:
+                    lat = _run_workload_idle_burst(
+                        executor, dag, cycles=cycles, burst_size=burst_size, idle_sec=idle_sec,
+                        inter_arrival_sec=inter_arrival_sec, logger=logger, exp_name=exp_name
+                    )
         finally:
             service.stop()
         t1 = time.time()
@@ -288,6 +336,8 @@ def search_min_cost(
             'warmup_calls_per_min': warmup_per_min,
             'duration_sec': duration_sec,
             'meets_target': s['p99_ms'] <= target_p99,
+            'experiment_mode': experiment_mode,
+            'inject_nodes': inject_nodes,
         }
         results.append(row)
 
@@ -322,8 +372,10 @@ def main():
     parser.add_argument('--burst-size', type=int, default=50)
     parser.add_argument('--idle-sec', type=float, default=300.0)
     parser.add_argument('--inter-arrival-sec', type=float, default=0.5)
-    parser.add_argument('--cold-detect-mode', type=str, default='simulated', choices=['simulated', 'real'])
+    parser.add_argument('--experiment-mode', type=str, default='simulated', choices=['simulated', 'real_inject'])
     parser.add_argument('--simulated-tau-sec', type=float, default=120.0)
+    parser.add_argument('--inject-nodes', type=str, default='')
+    parser.add_argument('--inject-env-key', type=str, default='COLD_TOKEN')
     parser.add_argument('--branch-threshold', type=float, default=0.7)
     parser.add_argument('--multihop-depth', type=int, default=2)
     args = parser.parse_args()
@@ -340,21 +392,57 @@ def main():
     executor = DAGExecutor(client)
     logger = EventLogger(output_dir=args.output_dir)
 
-    if args.cold_detect_mode == 'real':
+    if args.experiment_mode == 'real_inject':
         env_updates = {'COLD_DETECT_MODE': 'real'}
     else:
         env_updates = {'COLD_DETECT_MODE': 'simulated', 'SIMULATED_TAU_SEC': args.simulated_tau_sec}
     _apply_env(client, all_nodes, env_updates)
 
-    baseline_exp = f"exp4_{args.dag}_baseline_allwarm"
-    baseline_lat = _measure_warm_baseline(
-        executor, dag, warm_nodes=all_nodes, warmup_rounds=args.warm_baseline_rounds, burst_size=args.warm_baseline_burst,
-        logger=logger, exp_name=baseline_exp
-    )
-    baseline_p99 = _summarize(baseline_lat)['p99_ms']
-    target_p99 = baseline_p99 + float(args.margin_ms)
+    inject_nodes = _parse_csv_list(args.inject_nodes)
+    if not inject_nodes and args.experiment_mode == 'real_inject':
+        inject_nodes = [dag.get('start_node')]
+
+    if args.experiment_mode == 'real_inject':
+        baseline_interval = min([float(x) for x in intervals]) if intervals else 5.0
+        baseline_service = WarmupService(client=client, functions=list(sorted(all_nodes)), interval_sec=baseline_interval)
+        baseline_service.start()
+        try:
+            baseline_exp = f"exp4_{args.dag}_baseline_allwarm_real"
+            def on_cycle_start(_):
+                _force_cold_start_env(client, inject_nodes, env_key=args.inject_env_key)
+            baseline_lat = _run_workload_idle_burst_with_cycle_hook(
+                executor, dag, cycles=args.cycles, burst_size=args.burst_size, idle_sec=args.idle_sec,
+                inter_arrival_sec=args.inter_arrival_sec, logger=logger, exp_name=baseline_exp, on_cycle_start=on_cycle_start
+            )
+        finally:
+            baseline_service.stop()
+        baseline_p99 = _summarize(baseline_lat)['p99_ms']
+        target_p99 = baseline_p99 + float(args.margin_ms)
+        baseline_meta = {'baseline_interval_sec': baseline_interval}
+    else:
+        baseline_exp = f"exp4_{args.dag}_baseline_allwarm"
+        baseline_lat = _measure_warm_baseline(
+            executor, dag, warm_nodes=all_nodes, warmup_rounds=args.warm_baseline_rounds, burst_size=args.warm_baseline_burst,
+            logger=logger, exp_name=baseline_exp
+        )
+        baseline_p99 = _summarize(baseline_lat)['p99_ms']
+        target_p99 = baseline_p99 + float(args.margin_ms)
+        baseline_meta = {'warm_baseline_rounds': args.warm_baseline_rounds, 'warm_baseline_burst': args.warm_baseline_burst}
+
     with open(os.path.join(args.output_dir, f"exp4_{args.dag}_target.json"), 'w', encoding='utf-8') as f:
-        json.dump({'baseline_p99_ms': baseline_p99, 'target_p99_ms': target_p99, 'env': env_updates}, f, ensure_ascii=False, indent=2)
+        json.dump(
+            {
+                'baseline_p99_ms': baseline_p99,
+                'target_p99_ms': target_p99,
+                'env': env_updates,
+                'experiment_mode': args.experiment_mode,
+                'inject_nodes': inject_nodes,
+                'baseline_meta': baseline_meta,
+            },
+            f,
+            ensure_ascii=False,
+            indent=2,
+        )
 
     best_rows = []
     for method in methods:
@@ -373,6 +461,9 @@ def main():
             burst_size=args.burst_size,
             idle_sec=args.idle_sec,
             inter_arrival_sec=args.inter_arrival_sec,
+            experiment_mode=args.experiment_mode,
+            inject_nodes=inject_nodes,
+            inject_env_key=args.inject_env_key,
             model_params=model_params,
             client=client,
             executor=executor,
