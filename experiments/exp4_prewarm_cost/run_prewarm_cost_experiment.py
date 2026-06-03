@@ -5,6 +5,7 @@ import json
 import argparse
 import statistics
 import threading
+import random
 from tqdm import tqdm
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
@@ -188,14 +189,48 @@ def _measure_warm_baseline(executor, dag, warm_nodes, warmup_rounds, burst_size,
     return latencies
 
 
+def _apply_env(client, function_names, updates):
+    function_names = list(function_names)
+    for fn in function_names:
+        max_retries = 10
+        for attempt in range(max_retries):
+            try:
+                cfg = client.client.get_function_configuration(FunctionName=fn)
+                env = cfg.get('Environment', {}).get('Variables', {}) or {}
+                for k, v in updates.items():
+                    if v is None:
+                        env.pop(k, None)
+                    else:
+                        env[k] = str(v)
+                client.client.update_function_configuration(
+                    FunctionName=fn,
+                    Environment={'Variables': env},
+                )
+                waiter = client.client.get_waiter('function_updated')
+                waiter.wait(
+                    FunctionName=fn,
+                    WaiterConfig={'Delay': 2, 'MaxAttempts': 60},
+                )
+                break
+            except (
+                client.client.exceptions.ResourceConflictException,
+                client.client.exceptions.TooManyRequestsException,
+                client.client.exceptions.ServiceException,
+            ):
+                if attempt < max_retries - 1:
+                    time.sleep((2 ** attempt) + random.random())
+                    continue
+                raise
+
+
 def search_min_cost(
     dag_name,
+    dag,
     method,
     interval_candidates,
     output_dir,
-    margin_ms,
-    warm_baseline_burst,
-    warm_baseline_rounds,
+    baseline_p99,
+    target_p99,
     workload,
     workflow_count,
     gap_sec,
@@ -204,22 +239,11 @@ def search_min_cost(
     idle_sec,
     inter_arrival_sec,
     model_params,
+    client,
+    executor,
+    logger,
 ):
     os.makedirs(output_dir, exist_ok=True)
-    client = LambdaClient()
-    executor = DAGExecutor(client)
-    dag = WORKFLOWS[dag_name]
-    logger = EventLogger(output_dir=output_dir)
-
-    all_nodes = set(dag.get('nodes', {}).keys())
-
-    baseline_exp = f"exp4_{dag_name}_baseline_allwarm"
-    baseline_lat = _measure_warm_baseline(
-        executor, dag, warm_nodes=all_nodes, warmup_rounds=warm_baseline_rounds, burst_size=warm_baseline_burst,
-        logger=logger, exp_name=baseline_exp
-    )
-    baseline_p99 = _summarize(baseline_lat)['p99_ms']
-    target_p99 = baseline_p99 + float(margin_ms)
 
     results = []
 
@@ -298,6 +322,8 @@ def main():
     parser.add_argument('--burst-size', type=int, default=50)
     parser.add_argument('--idle-sec', type=float, default=300.0)
     parser.add_argument('--inter-arrival-sec', type=float, default=0.5)
+    parser.add_argument('--cold-detect-mode', type=str, default='simulated', choices=['simulated', 'real'])
+    parser.add_argument('--simulated-tau-sec', type=float, default=120.0)
     parser.add_argument('--branch-threshold', type=float, default=0.7)
     parser.add_argument('--multihop-depth', type=int, default=2)
     args = parser.parse_args()
@@ -307,16 +333,39 @@ def main():
 
     model_params = {'branch_threshold': args.branch_threshold, 'multihop_depth': args.multihop_depth}
 
+    dag = WORKFLOWS[args.dag]
+    all_nodes = set(dag.get('nodes', {}).keys())
+
+    client = LambdaClient()
+    executor = DAGExecutor(client)
+    logger = EventLogger(output_dir=args.output_dir)
+
+    if args.cold_detect_mode == 'real':
+        env_updates = {'COLD_DETECT_MODE': 'real'}
+    else:
+        env_updates = {'COLD_DETECT_MODE': 'simulated', 'SIMULATED_TAU_SEC': args.simulated_tau_sec}
+    _apply_env(client, all_nodes, env_updates)
+
+    baseline_exp = f"exp4_{args.dag}_baseline_allwarm"
+    baseline_lat = _measure_warm_baseline(
+        executor, dag, warm_nodes=all_nodes, warmup_rounds=args.warm_baseline_rounds, burst_size=args.warm_baseline_burst,
+        logger=logger, exp_name=baseline_exp
+    )
+    baseline_p99 = _summarize(baseline_lat)['p99_ms']
+    target_p99 = baseline_p99 + float(args.margin_ms)
+    with open(os.path.join(args.output_dir, f"exp4_{args.dag}_target.json"), 'w', encoding='utf-8') as f:
+        json.dump({'baseline_p99_ms': baseline_p99, 'target_p99_ms': target_p99, 'env': env_updates}, f, ensure_ascii=False, indent=2)
+
     best_rows = []
     for method in methods:
         best = search_min_cost(
             dag_name=args.dag,
+            dag=dag,
             method=method,
             interval_candidates=intervals,
             output_dir=args.output_dir,
-            margin_ms=args.margin_ms,
-            warm_baseline_burst=args.warm_baseline_burst,
-            warm_baseline_rounds=args.warm_baseline_rounds,
+            baseline_p99=baseline_p99,
+            target_p99=target_p99,
             workload=args.workload,
             workflow_count=args.workflow_count,
             gap_sec=args.gap_sec,
@@ -325,6 +374,9 @@ def main():
             idle_sec=args.idle_sec,
             inter_arrival_sec=args.inter_arrival_sec,
             model_params=model_params,
+            client=client,
+            executor=executor,
+            logger=logger,
         )
         best_rows.append(best)
         print(f"\nBEST {method}: interval={best['interval_sec']}s warmup/min={best['warmup_calls_per_min']:.2f} p99={best['p99_ms']:.1f} target={best['target_p99_ms']:.1f} nodes={len(best['plan_nodes'])}")
