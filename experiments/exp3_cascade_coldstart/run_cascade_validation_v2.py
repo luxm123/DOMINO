@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+﻿#!/usr/bin/env python
 """
 Phase 1/2 dry-run and Phase 3A E1 real runner for DOMINO cascade validation.
 
@@ -351,8 +351,9 @@ def normalize_invocation_result(
 
 
 def c_recycled(warm_probe: InvocationRecord, measured_call: InvocationRecord) -> bool:
-    if measured_call.cold_start is True:
-        return True
+    """Return True only if the execution environment appears recycled.
+    This is based on container_id/log_stream_name, not cold_start flags.
+    """
     if warm_probe.container_id and measured_call.container_id:
         return warm_probe.container_id != measured_call.container_id
     if warm_probe.log_stream_name and measured_call.log_stream_name:
@@ -540,3 +541,4 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
