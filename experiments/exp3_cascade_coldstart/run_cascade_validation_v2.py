@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """
-Phase 1 dry-run trial matrix generator for DOMINO cascade validation.
+Phase 1/2 dry-run and Phase 3A E1 real runner for DOMINO cascade validation.
 
-Safety guarantees for Phase 1:
+Dry-run safety guarantees:
 - Does not import boto3.
 - Does not import LambdaClient.
 - Does not call AWS.
@@ -10,8 +10,12 @@ Safety guarantees for Phase 1:
 - Does not update Lambda configuration.
 - Does not sleep for real delay values.
 
-It only reads a YAML config, builds a planned trial matrix, prints optional
-matrix output, and writes local dry-run artifacts under results/<experiment_id>/.
+Real execution safety guarantees for Phase 3A:
+- Requires --confirm-real-run.
+- Supports E1_retention_sensitivity only.
+- Invokes Lambda function C only.
+- Does not query CloudWatch.
+- Does not update Lambda configuration.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import csv
 import json
 import shutil
 import sys
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +50,34 @@ class TrialSpec:
     planned_invocation_count: int
     planned_invocation_roles: str
     mock_data: bool = True
+
+
+@dataclass(frozen=True)
+class InvocationRecord:
+    experiment_id: str
+    trial_id: str
+    experiment_name: str
+    group: str
+    topology: str
+    delay_seconds: int
+    repetition: int
+    invocation_role: str
+    function_key: str
+    function_name: str
+    aws_request_id: str
+    log_stream_name: str
+    container_id: str
+    cold_start: Optional[bool]
+    duration_ms: Optional[float]
+    client_duration_ms: Optional[float]
+    start_timestamp_utc: str
+    end_timestamp_utc: str
+    start_time_epoch: Optional[float]
+    end_time_epoch: Optional[float]
+    status: str
+    error: str
+    dry_run: bool = False
+    mock_data: bool = False
 
 
 def utc_experiment_id(experiment_name: str) -> str:
@@ -142,6 +175,7 @@ def build_trial_matrix(
     delays: Optional[List[int]],
     repetitions: Optional[int],
     experiment_id: str,
+    dry_run: bool = True,
 ) -> List[TrialSpec]:
     exp_cfg = get_experiment_config(config, experiment_name)
     topology = str(exp_cfg.get("topology", "unknown"))
@@ -171,10 +205,10 @@ def build_trial_matrix(
                         topology=topology,
                         delay_seconds=int(delay),
                         repetition=int(repetition),
-                        dry_run=True,
+                        dry_run=dry_run,
                         planned_invocation_count=len(roles),
                         planned_invocation_roles=";".join(roles),
-                        mock_data=True,
+                        mock_data=dry_run,
                     )
                 )
     return trials
@@ -205,6 +239,22 @@ def write_planned_trials_jsonl(trials: Iterable[TrialSpec], path: Path) -> None:
     with path.open("w", encoding="utf-8") as f:
         for trial in trials:
             f.write(json.dumps(asdict(trial), ensure_ascii=False) + "\n")
+
+
+def write_dicts_csv(rows: List[Dict[str, Any]], path: Path, fieldnames: Optional[List[str]] = None) -> None:
+    if not rows:
+        return
+    names = fieldnames or list(rows[0].keys())
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=names, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_dicts_jsonl(rows: Iterable[Dict[str, Any]], path: Path) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
 def print_matrix(trials: List[TrialSpec], max_rows: int = 200) -> None:
@@ -238,14 +288,176 @@ def write_summary(summary: Dict[str, Any], results_dir: Path) -> None:
         json.dump(summary, f, ensure_ascii=False, indent=2)
 
 
+def epoch_to_utc_iso(value: Optional[float]) -> str:
+    if value is None:
+        return ""
+    return datetime.fromtimestamp(float(value), timezone.utc).isoformat()
+
+
+def config_function_name(config: Dict[str, Any], function_key: str) -> str:
+    functions = config.get("aws", {}).get("functions", {})
+    name = functions.get(function_key)
+    if not name:
+        raise ValueError(f"Missing aws.functions.{function_key} in config")
+    return str(name)
+
+
+def config_region(config: Dict[str, Any]) -> str:
+    return str(config.get("aws", {}).get("region", "us-east-1"))
+
+
+def normalize_invocation_result(
+    result: Dict[str, Any],
+    trial: TrialSpec,
+    invocation_role: str,
+    function_key: str,
+    function_name: str,
+) -> InvocationRecord:
+    status = str(result.get("status", "unknown"))
+    error = ""
+    if status != "success":
+        error = str(result.get("error") or result.get("error_type") or "")
+        if not error and "payload" in result:
+            error = json.dumps(result.get("payload"), ensure_ascii=False)
+
+    duration_ms = result.get("lambda_duration_ms")
+    if duration_ms is None:
+        duration_ms = result.get("duration_ms")
+
+    return InvocationRecord(
+        experiment_id=trial.experiment_id,
+        trial_id=trial.trial_id,
+        experiment_name=trial.experiment_name,
+        group=trial.group,
+        topology=trial.topology,
+        delay_seconds=trial.delay_seconds,
+        repetition=trial.repetition,
+        invocation_role=invocation_role,
+        function_key=function_key,
+        function_name=function_name,
+        aws_request_id=str(result.get("request_id") or ""),
+        log_stream_name=str(result.get("log_stream_name") or ""),
+        container_id=str(result.get("container_id") or ""),
+        cold_start=result.get("was_cold"),
+        duration_ms=float(duration_ms) if duration_ms is not None else None,
+        client_duration_ms=float(result["duration_ms"]) if result.get("duration_ms") is not None else None,
+        start_timestamp_utc=epoch_to_utc_iso(result.get("start_time")),
+        end_timestamp_utc=epoch_to_utc_iso(result.get("end_time")),
+        start_time_epoch=float(result["start_time"]) if result.get("start_time") is not None else None,
+        end_time_epoch=float(result["end_time"]) if result.get("end_time") is not None else None,
+        status=status,
+        error=error,
+    )
+
+
+def c_recycled(warm_probe: InvocationRecord, measured_call: InvocationRecord) -> bool:
+    if measured_call.cold_start is True:
+        return True
+    if warm_probe.container_id and measured_call.container_id:
+        return warm_probe.container_id != measured_call.container_id
+    if warm_probe.log_stream_name and measured_call.log_stream_name:
+        return warm_probe.log_stream_name != measured_call.log_stream_name
+    return False
+
+
+def build_e1_trial_result(
+    trial: TrialSpec,
+    warm_probe: InvocationRecord,
+    measured_call: InvocationRecord,
+) -> Dict[str, Any]:
+    recycled = c_recycled(warm_probe, measured_call)
+    errors = [r.error for r in (warm_probe, measured_call) if r.error]
+    return {
+        "experiment_id": trial.experiment_id,
+        "trial_id": trial.trial_id,
+        "experiment_name": trial.experiment_name,
+        "group": trial.group,
+        "topology": trial.topology,
+        "delay_seconds": trial.delay_seconds,
+        "repetition": trial.repetition,
+        "C_recycled": recycled,
+        "C_cold_start": measured_call.cold_start,
+        "C_warm_probe_cold_start": warm_probe.cold_start,
+        "C_measured_call_cold_start": measured_call.cold_start,
+        "C_warm_probe_container_id": warm_probe.container_id,
+        "C_measured_call_container_id": measured_call.container_id,
+        "C_warm_probe_log_stream_name": warm_probe.log_stream_name,
+        "C_measured_call_log_stream_name": measured_call.log_stream_name,
+        "C_warm_probe_duration_ms": warm_probe.duration_ms,
+        "C_measured_call_duration_ms": measured_call.duration_ms,
+        "workflow_latency_ms": "",
+        "warmup_count": 1,
+        "estimated_cost": "",
+        "B_injection_success": "",
+        "error": "; ".join(errors),
+        "dry_run": False,
+        "mock_data": False,
+    }
+
+
+def import_lambda_client():
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from orchestrator.lambda_client import LambdaClient
+
+    return LambdaClient
+
+
+def run_real_e1(config: Dict[str, Any], trials: List[TrialSpec]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    LambdaClient = import_lambda_client()
+    client = LambdaClient(region_name=config_region(config))
+    function_name = config_function_name(config, "C")
+
+    invocation_rows: List[Dict[str, Any]] = []
+    trial_rows: List[Dict[str, Any]] = []
+
+    for idx, trial in enumerate(trials, start=1):
+        print(
+            f"real E1 trial {idx}/{len(trials)}: "
+            f"delay={trial.delay_seconds}s repetition={trial.repetition}"
+        )
+
+        warm_result = client.invoke(
+            function_name,
+            payload={
+                "experiment": trial.experiment_name,
+                "trial_id": trial.trial_id,
+                "role": "warm_probe",
+            },
+            async_invoke=False,
+        )
+        warm_probe = normalize_invocation_result(warm_result, trial, "warm_probe", "C", function_name)
+        invocation_rows.append(asdict(warm_probe))
+
+        time.sleep(trial.delay_seconds)
+
+        measured_result = client.invoke(
+            function_name,
+            payload={
+                "experiment": trial.experiment_name,
+                "trial_id": trial.trial_id,
+                "role": "measured_call",
+            },
+            async_invoke=False,
+        )
+        measured_call = normalize_invocation_result(measured_result, trial, "measured_call", "C", function_name)
+        invocation_rows.append(asdict(measured_call))
+
+        trial_rows.append(build_e1_trial_result(trial, warm_probe, measured_call))
+
+    return invocation_rows, trial_rows
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Phase 1 dry-run matrix generator for cascade validation")
+    parser = argparse.ArgumentParser(description="Phase 1/2 dry-run and Phase 3A E1 real runner")
     parser.add_argument("--config", default="config/cascade_experiment.yaml", help="Path to YAML config")
     parser.add_argument("--experiment", required=True, help="Experiment name, e.g. E1_retention_sensitivity")
     parser.add_argument("--groups", default=None, help="Comma-separated groups to include")
     parser.add_argument("--delays", default=None, help="Comma-separated delay seconds to include")
     parser.add_argument("--repetitions", type=int, default=None, help="Override repetitions")
-    parser.add_argument("--dry-run", action="store_true", help="Required in Phase 1")
+    parser.add_argument("--dry-run", action="store_true", help="Generate local dry-run artifacts only")
+    parser.add_argument("--confirm-real-run", action="store_true", help="Allow real Phase 3A E1 Lambda invocations")
     parser.add_argument("--output-root", default=None, help="Override output root directory")
     parser.add_argument("--print-matrix", action="store_true", help="Print planned trial rows")
     return parser.parse_args(argv)
@@ -254,12 +466,20 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
 
-    if not args.dry_run:
-        print("Phase 1 supports dry-run only. Re-run with --dry-run.", file=sys.stderr)
+    if args.dry_run and args.confirm_real_run:
+        print("Choose either --dry-run or --confirm-real-run, not both.", file=sys.stderr)
+        return 2
+
+    if not args.dry_run and not args.confirm_real_run:
+        print("Safety stop: use --dry-run or explicitly pass --confirm-real-run.", file=sys.stderr)
         return 2
 
     config_path = Path(args.config)
     config = load_config(config_path)
+
+    if args.confirm_real_run and args.experiment != "E1_retention_sensitivity":
+        print("Phase 3A real execution supports E1_retention_sensitivity only.", file=sys.stderr)
+        return 2
 
     output_root = Path(args.output_root or config.get("output", {}).get("root_dir", "results"))
     experiment_id = utc_experiment_id(args.experiment)
@@ -271,10 +491,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         delays=parse_int_list(args.delays),
         repetitions=args.repetitions,
         experiment_id=experiment_id,
+        dry_run=args.dry_run,
     )
 
     results_dir = ensure_results_dir(output_root, experiment_id)
     write_config_snapshot(config_path, results_dir)
+
+    if args.confirm_real_run:
+        invocation_rows, trial_rows = run_real_e1(config, trials)
+        write_dicts_jsonl(invocation_rows, results_dir / "raw_invocations.jsonl")
+        write_dicts_csv(invocation_rows, results_dir / "raw_invocations.csv")
+        write_dicts_csv(trial_rows, results_dir / "trial_results.csv")
+
+        print("\n=== Phase 3A E1 real run completed ===")
+        print(f"experiment_id: {experiment_id}")
+        print(f"results_dir: {results_dir}")
+        print(f"trial_count: {len(trial_rows)}")
+        print(f"lambda_invocations: {len(invocation_rows)}")
+        print("CloudWatch queries: 0")
+        print("Lambda configuration updates: 0")
+        return 0
+
     write_planned_trials_csv(trials, results_dir / "planned_trials.csv")
     write_planned_trials_jsonl(trials, results_dir / "planned_trials.jsonl")
     summary = summarize(trials)
