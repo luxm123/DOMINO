@@ -1,6 +1,6 @@
 ﻿#!/usr/bin/env python
 """
-Phase 1/2 dry-run and Phase 3A E1 real runner for DOMINO cascade validation.
+Phase 1/2 dry-run and Phase 3A/3B E1/E2 real runner for DOMINO cascade validation.
 
 Dry-run safety guarantees:
 - Does not import boto3.
@@ -10,12 +10,12 @@ Dry-run safety guarantees:
 - Does not update Lambda configuration.
 - Does not sleep for real delay values.
 
-Real execution safety guarantees for Phase 3A:
+Real execution safety guarantees:
 - Requires --confirm-real-run.
-- Supports E1_retention_sensitivity only.
-- Invokes Lambda function C only.
+- Supports E1_retention_sensitivity and E2_cascade_validation only.
+- E2 Lambda configuration updates require --allow-config-updates.
 - Does not query CloudWatch.
-- Does not update Lambda configuration.
+- Does not update Lambda configuration unless explicitly allowed for E2 injection groups.
 """
 
 from __future__ import annotations
@@ -78,6 +78,61 @@ class InvocationRecord:
     error: str
     dry_run: bool = False
     mock_data: bool = False
+
+
+INVOCATION_FIELDNAMES = [
+    "experiment_id",
+    "trial_id",
+    "experiment_name",
+    "group",
+    "topology",
+    "delay_seconds",
+    "repetition",
+    "function_name",
+    "invocation_role",
+    "function_key",
+    "aws_request_id",
+    "log_stream_name",
+    "container_id",
+    "cold_start",
+    "duration_ms",
+    "client_duration_ms",
+    "start_timestamp_utc",
+    "end_timestamp_utc",
+    "start_time_epoch",
+    "end_time_epoch",
+    "status",
+    "error",
+    "dry_run",
+    "mock_data",
+]
+
+
+E2_TRIAL_FIELDNAMES = [
+    "experiment_id",
+    "trial_id",
+    "experiment_name",
+    "group",
+    "topology",
+    "delay_seconds",
+    "repetition",
+    "C_probe_container_id",
+    "C_workflow_container_id",
+    "C_probe_log_stream_name",
+    "C_workflow_log_stream_name",
+    "C_recycled",
+    "C_cold_start",
+    "A_cold_start",
+    "B_cold_start",
+    "B_injection_success",
+    "A_injection_success",
+    "workflow_latency_ms",
+    "warmup_count",
+    "estimated_cost",
+    "error",
+    "dry_run",
+    "mock_data",
+]
 
 
 def utc_experiment_id(experiment_name: str) -> str:
@@ -396,6 +451,66 @@ def build_e1_trial_result(
     }
 
 
+def find_invocation(records: List[InvocationRecord], role: str) -> Optional[InvocationRecord]:
+    for record in records:
+        if record.invocation_role == role:
+            return record
+    return None
+
+
+def workflow_latency_ms(start_record: Optional[InvocationRecord], end_record: Optional[InvocationRecord]) -> Any:
+    if not start_record or not end_record:
+        return ""
+    if start_record.start_time_epoch is None or end_record.end_time_epoch is None:
+        return ""
+    return (end_record.end_time_epoch - start_record.start_time_epoch) * 1000.0
+
+
+def build_e2_trial_result(
+    trial: TrialSpec,
+    records: List[InvocationRecord],
+    b_injection_success: Any = "",
+    a_injection_success: Any = "",
+) -> Dict[str, Any]:
+    c_probe = find_invocation(records, "C_warm_probe")
+    c_workflow = find_invocation(records, "C_workflow")
+    a_workflow = find_invocation(records, "A_workflow") or find_invocation(records, "A_workflow_cold")
+    b_workflow = (
+        find_invocation(records, "B_workflow_delay")
+        or find_invocation(records, "B_workflow_cold_delay")
+    )
+
+    errors = [r.error for r in records if r.error]
+    recycled = c_recycled(c_probe, c_workflow) if c_probe and c_workflow else False
+    warmup_count = 1 if trial.group == "delay_only_control" else 0
+
+    return {
+        "experiment_id": trial.experiment_id,
+        "trial_id": trial.trial_id,
+        "experiment_name": trial.experiment_name,
+        "group": trial.group,
+        "topology": trial.topology,
+        "delay_seconds": trial.delay_seconds,
+        "repetition": trial.repetition,
+        "C_probe_container_id": c_probe.container_id if c_probe else "",
+        "C_workflow_container_id": c_workflow.container_id if c_workflow else "",
+        "C_probe_log_stream_name": c_probe.log_stream_name if c_probe else "",
+        "C_workflow_log_stream_name": c_workflow.log_stream_name if c_workflow else "",
+        "C_recycled": recycled,
+        "C_cold_start": c_workflow.cold_start if c_workflow else "",
+        "A_cold_start": a_workflow.cold_start if a_workflow else "",
+        "B_cold_start": b_workflow.cold_start if b_workflow else "",
+        "B_injection_success": b_injection_success,
+        "A_injection_success": a_injection_success,
+        "workflow_latency_ms": workflow_latency_ms(a_workflow, c_workflow),
+        "warmup_count": warmup_count,
+        "estimated_cost": "",
+        "error": "; ".join(errors),
+        "dry_run": False,
+        "mock_data": False,
+    }
+
+
 def import_lambda_client():
     repo_root = Path(__file__).resolve().parents[2]
     if str(repo_root) not in sys.path:
@@ -450,15 +565,165 @@ def run_real_e1(config: Dict[str, Any], trials: List[TrialSpec]) -> tuple[List[D
     return invocation_rows, trial_rows
 
 
+def invoke_for_trial(
+    client: Any,
+    trial: TrialSpec,
+    function_key: str,
+    function_name: str,
+    invocation_role: str,
+    payload: Dict[str, Any],
+) -> InvocationRecord:
+    start_time = time.time()
+    try:
+        result = client.invoke(function_name, payload=payload, async_invoke=False)
+    except Exception as exc:
+        end_time = time.time()
+        result = {
+            "status": "error",
+            "function_name": function_name,
+            "start_time": start_time,
+            "end_time": end_time,
+            "duration_ms": (end_time - start_time) * 1000,
+            "error": str(exc),
+        }
+    return normalize_invocation_result(result, trial, invocation_role, function_key, function_name)
+
+
+def run_real_e2(
+    config: Dict[str, Any],
+    trials: List[TrialSpec],
+    allow_config_updates: bool,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+    LambdaClient = import_lambda_client()
+    client = LambdaClient(region_name=config_region(config))
+    function_names = {
+        "A": config_function_name(config, "A"),
+        "B": config_function_name(config, "B"),
+        "C": config_function_name(config, "C"),
+    }
+
+    invocation_rows: List[Dict[str, Any]] = []
+    trial_rows: List[Dict[str, Any]] = []
+    config_update_count = 0
+
+    for idx, trial in enumerate(trials, start=1):
+        print(
+            f"real E2 trial {idx}/{len(trials)}: group={trial.group} "
+            f"delay={trial.delay_seconds}s repetition={trial.repetition}"
+        )
+
+        records: List[InvocationRecord] = []
+        b_injection_success: Any = ""
+        a_injection_success: Any = ""
+
+        def payload(role: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            data = {
+                "experiment": trial.experiment_name,
+                "trial_id": trial.trial_id,
+                "group": trial.group,
+                "role": role,
+            }
+            if extra:
+                data.update(extra)
+            return data
+
+        if trial.group == "delay_only_control":
+            records.append(
+                invoke_for_trial(
+                    client,
+                    trial,
+                    "B",
+                    function_names["B"],
+                    "B_warmup",
+                    payload("B_warmup", {"warmup": True}),
+                )
+            )
+        elif trial.group == "inject_B_cold":
+            if not allow_config_updates:
+                raise RuntimeError("internal safety error: missing --allow-config-updates for inject_B_cold")
+            b_injection_success = client.force_cold_start_by_env(function_names["B"])
+            config_update_count += 1
+        elif trial.group == "inject_A_cold_control":
+            if not allow_config_updates:
+                raise RuntimeError("internal safety error: missing --allow-config-updates for inject_A_cold_control")
+            a_injection_success = client.force_cold_start_by_env(function_names["A"])
+            config_update_count += 1
+        else:
+            raise ValueError(f"Unsupported real E2 group: {trial.group}")
+
+        records.append(
+            invoke_for_trial(
+                client,
+                trial,
+                "C",
+                function_names["C"],
+                "C_warm_probe",
+                payload("C_warm_probe"),
+            )
+        )
+
+        a_role = "A_workflow_cold" if trial.group == "inject_A_cold_control" else "A_workflow"
+        records.append(
+            invoke_for_trial(
+                client,
+                trial,
+                "A",
+                function_names["A"],
+                a_role,
+                payload(a_role),
+            )
+        )
+
+        b_role = "B_workflow_cold_delay" if trial.group == "inject_B_cold" else "B_workflow_delay"
+        records.append(
+            invoke_for_trial(
+                client,
+                trial,
+                "B",
+                function_names["B"],
+                b_role,
+                payload(b_role, {"sleep_ms": int(trial.delay_seconds) * 1000}),
+            )
+        )
+
+        records.append(
+            invoke_for_trial(
+                client,
+                trial,
+                "C",
+                function_names["C"],
+                "C_workflow",
+                payload("C_workflow"),
+            )
+        )
+
+        invocation_rows.extend(asdict(record) for record in records)
+        trial_rows.append(
+            build_e2_trial_result(
+                trial,
+                records,
+                b_injection_success=b_injection_success,
+                a_injection_success=a_injection_success,
+            )
+        )
+
+    return invocation_rows, trial_rows, config_update_count
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Phase 1/2 dry-run and Phase 3A E1 real runner")
+    parser = argparse.ArgumentParser(description="Phase 1/2 dry-run and Phase 3A/3B real runner")
     parser.add_argument("--config", default="config/cascade_experiment.yaml", help="Path to YAML config")
     parser.add_argument("--experiment", required=True, help="Experiment name, e.g. E1_retention_sensitivity")
     parser.add_argument("--groups", default=None, help="Comma-separated groups to include")
     parser.add_argument("--delays", default=None, help="Comma-separated delay seconds to include")
     parser.add_argument("--repetitions", type=int, default=None, help="Override repetitions")
     parser.add_argument("--dry-run", action="store_true", help="Generate local dry-run artifacts only")
-    parser.add_argument("--confirm-real-run", action="store_true", help="Allow real Phase 3A E1 Lambda invocations")
+    parser.add_argument("--confirm-real-run", action="store_true", help="Allow real Lambda invocations")
+    parser.add_argument(
+        "--allow-config-updates",
+        action="store_true",
+        help="Allow Lambda configuration updates for E2 cold-injection groups",
+    )
     parser.add_argument("--output-root", default=None, help="Override output root directory")
     parser.add_argument("--print-matrix", action="store_true", help="Print planned trial rows")
     return parser.parse_args(argv)
@@ -478,8 +743,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     config_path = Path(args.config)
     config = load_config(config_path)
 
-    if args.confirm_real_run and args.experiment != "E1_retention_sensitivity":
-        print("Phase 3A real execution supports E1_retention_sensitivity only.", file=sys.stderr)
+    if args.confirm_real_run and args.experiment not in {"E1_retention_sensitivity", "E2_cascade_validation"}:
+        print("Real execution supports E1_retention_sensitivity and E2_cascade_validation only.", file=sys.stderr)
         return 2
 
     output_root = Path(args.output_root or config.get("output", {}).get("root_dir", "results"))
@@ -495,22 +760,55 @@ def main(argv: Optional[List[str]] = None) -> int:
         dry_run=args.dry_run,
     )
 
+    e2_real_supported_groups = {"delay_only_control", "inject_B_cold", "inject_A_cold_control"}
+    e2_injection_groups = {"inject_B_cold", "inject_A_cold_control"}
+    if args.confirm_real_run and args.experiment == "E2_cascade_validation":
+        selected_groups = {trial.group for trial in trials}
+        unsupported_groups = selected_groups - e2_real_supported_groups
+        if unsupported_groups:
+            print(
+                "Phase 3B real E2 supports these groups only: "
+                f"{', '.join(sorted(e2_real_supported_groups))}. "
+                f"Unsupported: {', '.join(sorted(unsupported_groups))}",
+                file=sys.stderr,
+            )
+            return 2
+        if selected_groups & e2_injection_groups and not args.allow_config_updates:
+            print(
+                "Safety stop: E2 injection groups require --allow-config-updates before "
+                "Lambda configuration can be touched.",
+                file=sys.stderr,
+            )
+            return 2
+
     results_dir = ensure_results_dir(output_root, experiment_id)
     write_config_snapshot(config_path, results_dir)
 
     if args.confirm_real_run:
-        invocation_rows, trial_rows = run_real_e1(config, trials)
+        config_update_count = 0
+        if args.experiment == "E1_retention_sensitivity":
+            invocation_rows, trial_rows = run_real_e1(config, trials)
+        else:
+            invocation_rows, trial_rows, config_update_count = run_real_e2(
+                config,
+                trials,
+                allow_config_updates=args.allow_config_updates,
+            )
         write_dicts_jsonl(invocation_rows, results_dir / "raw_invocations.jsonl")
-        write_dicts_csv(invocation_rows, results_dir / "raw_invocations.csv")
-        write_dicts_csv(trial_rows, results_dir / "trial_results.csv")
+        write_dicts_csv(invocation_rows, results_dir / "raw_invocations.csv", INVOCATION_FIELDNAMES)
+        if args.experiment == "E2_cascade_validation":
+            write_dicts_csv(trial_rows, results_dir / "trial_results.csv", E2_TRIAL_FIELDNAMES)
+        else:
+            write_dicts_csv(trial_rows, results_dir / "trial_results.csv")
 
-        print("\n=== Phase 3A E1 real run completed ===")
+        phase_label = "Phase 3A E1" if args.experiment == "E1_retention_sensitivity" else "Phase 3B E2"
+        print(f"\n=== {phase_label} real run completed ===")
         print(f"experiment_id: {experiment_id}")
         print(f"results_dir: {results_dir}")
         print(f"trial_count: {len(trial_rows)}")
         print(f"lambda_invocations: {len(invocation_rows)}")
         print("CloudWatch queries: 0")
-        print("Lambda configuration updates: 0")
+        print(f"Lambda configuration updates: {config_update_count}")
         return 0
 
     write_planned_trials_csv(trials, results_dir / "planned_trials.csv")
